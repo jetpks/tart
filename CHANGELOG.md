@@ -14,6 +14,17 @@
 
 ### Changed
 
+- **Vendored pi model catalogue refreshed to pi v1.8.0 + the live pi.dev
+  catalogue.** `vendor/pi-models/` now carries the hydrated data of a
+  v1.8.0 checkout (`867444aa6`) from catalogue revision
+  `sha256-0b9f0a93…` (2026-12-04): +449/−321 model entries, one new
+  provider shard (`qwen-token-plan-individual-cn`). Newly resolvable
+  examples: `deepseek-v4.1-flash-1017`, `glm-5.4`,
+  `thinkingmachines/inkling-2-small`, `alibaba/qwen4-35b-a3b`. No code
+  change — the fill-only seam, the baseUrl match rule and the six-key
+  compat pick are untouched; `catalogRevision` joins `.manifest.json`
+  (ATTRIBUTION.md carries the hydration recipe, since pi does not commit
+  the data shards).
 - **A bad mcp.json never crashes a boot (I122, the models.json law).**
   Malformed JSON, a bad root shape, an invalid server row, or an
   unsupported transport is a named warning (a command-line row
