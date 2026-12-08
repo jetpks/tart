@@ -1111,6 +1111,193 @@ module Tart
       end
     end
 
+    # --- I124 (M7/M8): owned records never meet the reaper; the watcher's
+    # --- event queue. The bare-seat legs (no Sync) are deliberate: with
+    # --- no reactor, ensure_watcher arms nothing, so an exited child sits
+    # --- in the race window (still :running, no result.json) for as long
+    # --- as the test pleases — the deterministic driver the legs gate on.
+
+    def test_box_sweep_between_the_exit_and_the_settle_completes_the_owned_run_and_notifies
+      @server.script([{type: :stream, content: "box race answer"}])
+      manager = new_manager
+      run = manager.spawn_run(agent: "worker", task: "box race", async: true, timeout_ms: 0, tool_timeout_ms: 0)
+
+      # Block on the reap instead of polling: when this returns the child
+      # is dead and reaped, and NOTHING has settled the owned record (the
+      # bare seat armed no watcher) — the exact race window the ≤5 s box
+      # sweep used to converge through the reaper's dead-pid leg.
+      begin
+        Process.detach(run[:pid]).join
+      rescue Errno::ECHILD, Errno::ESRCH
+        nil
+      end
+      assert_equal :running, manager.runs.first[:state], "the owned record sits unsettled in the race window"
+      refute File.file?(File.join(run[:dir], "result.json")), "nothing settled it yet"
+
+      assert_equal true, manager.box_sweep, "the sweep observes the box-observable settle"
+
+      settled = manager.runs.first
+      assert_equal :completed, settled[:state]
+      assert_equal "completed", JSON.parse(File.read(File.join(settled[:dir], "status.json")))['state']
+      result = JSON.parse(File.read(File.join(settled[:dir], "result.json")))
+      assert_equal true, result["success"]
+      assert_equal false, manager.outstanding?
+      notify = @hooks.pending_next_turn.find { |p| p[:custom_type] == Subagents::NOTIFY_CUSTOM_TYPE }
+      refute_nil notify, "the owned path queued the completion notification"
+      assert notify[:content].start_with?("Background task completed: **worker**")
+      assert_includes notify[:content], "box race answer"
+      assert_equal false, notify[:display]
+      # The fabricated failure is gone: no file in the run dir carries the
+      # reaper's stale-run repair text (I78 Law 2/3 — non-owned only).
+      Dir.glob(File.join(settled[:dir], "**", "*"), File::FNM_DOTMATCH).select { |path| File.file?(path) }
+         .each do |path|
+        refute File.read(path).include?("stale-run reconciliation"), "#{path} carries the stale-run repair text"
+      end
+    end
+
+    def test_the_reaper_refuses_an_owned_record_and_the_fleet_sweep_skips_it
+      @server.script([{type: :stream, content: "reap refusal answer"}])
+      manager = new_manager
+      run = manager.spawn_run(agent: "worker", task: "reap refusal", async: true, timeout_ms: 0, tool_timeout_ms: 0)
+      begin
+        Process.detach(run[:pid]).join
+      rescue Errno::ECHILD, Errno::ESRCH
+        nil
+      end
+      assert_equal :running, manager.runs.first[:state]
+
+      # sweep_home ALONE: the fleet read reaches the owned record through
+      # disk_find's return-existing dedupe and must skip it — the record
+      # and its on-disk status stay byte-identical, nothing queues.
+      before = File.read(File.join(run[:dir], "status.json"))
+      manager.send(:sweep_home)
+      assert_equal before, File.read(File.join(run[:dir], "status.json")), "the fleet sweep left the owned record untouched"
+      assert_equal :running, manager.send(:find_run, run[:id])[:state]
+      assert_empty @hooks.pending_next_turn, "no notification without the owned settle"
+
+      # A DIRECT reap_run on the owned record refuses UP FRONT: it routes
+      # through reconcile_run → settle_run — completed + the notify, never
+      # a reaper leg.
+      manager.send(:reap_run, manager.send(:find_run, run[:id]))
+      settled = manager.send(:find_run, run[:id])
+      assert_equal :completed, settled[:state]
+      assert_equal true, JSON.parse(File.read(File.join(settled[:dir], "result.json")))["success"]
+      refute File.read(File.join(settled[:dir], "result.json")).include?("stale-run reconciliation")
+      refute File.read(File.join(settled[:dir], "status.json")).include?("stale-run reconciliation")
+      assert @hooks.pending_next_turn.any? { |p| p[:custom_type] == Subagents::NOTIFY_CUSTOM_TYPE },
+             "the owned convergence queued the completion notification"
+      assert_equal false, manager.outstanding?
+    end
+
+    # The reader's arm lands one scheduler hop after spawn_run returns
+    # (the reader's eager resume parks in the pipe read and hands control
+    # through the event loop), and no signal seam fires on the arm: a
+    # bounded poll on the observable slot — never a sleep-for-event.
+    def await_armed_reader(manager, what)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        reader = manager.runs.first[:exit_reader]
+        return reader if reader&.alive?
+
+        sleep 0.02
+      end
+      flunk what
+    end
+
+    def test_exit_readers_are_armed_once_and_never_leak_past_a_settle_by_another_path
+      # I124 (M7): the scenario rides a Sync-wrapped host reactor — the
+      # watcher and its per-record readers are reactor tasks (I107/OQ5).
+      Sync do
+        @server.script([{type: :slow_stream, content: "s" * 200, chunk_every: 0.5}, {type: :stream, content: "never"}])
+        manager = new_manager
+        run = manager.spawn_run(agent: "worker", task: "armed once", async: true, timeout_ms: 0, tool_timeout_ms: 0)
+
+        # The watcher's first pass armed the record's reader; it parks on
+        # the exit pipe.
+        reader = await_armed_reader(manager, "the running record never carried an armed exit reader")
+
+        # Across several POLL_INTERVAL passes the reader is the SAME live
+        # task (never re-armed per pass). The elapse IS the assertion
+        # window (a negative over the cadence), not event synchronisation.
+        sleep(Subagents::Manager::POLL_INTERVAL * 2.5)
+        assert_same reader, manager.runs.first[:exit_reader], "the reader was armed ONCE — no per-pass re-arm"
+        assert reader.alive?
+
+        # The record settles by the STOP LADDER — not the watcher's
+        # re-scan — and the funnel leaves no reader behind.
+        receipt = manager.stop(id: run[:id])
+        assert_equal "Stop requested for async run #{run[:id]}.", receipt
+        wait_terminal(manager, run[:id])
+        settled = manager.runs.first
+        assert_equal :stopped, settled[:state]
+        assert_nil settled[:exit_reader], "the settle cleared the reader slot"
+        assert_nil settled[:exit_pipe]
+        refute reader.alive?, "no parked reader outlives the settle by another path"
+      end
+    end
+
+    def test_the_watcher_settles_the_first_exit_at_once_while_a_sibling_still_runs
+      # I124 (M7): the Sync-wrapped host reactor carries both readers (the
+      # event queue handles the first EOF regardless of the sibling pipe).
+      Sync do
+        slow_match = ->(body) { body["messages"].to_a.any? { |m| m["role"] == "user" && m["content"].to_s.include?("SLOW-SIBLING-TASK") } }
+        fast_match = ->(body) { body["messages"].to_a.any? { |m| m["role"] == "user" && m["content"].to_s.include?("FAST-SIBLING-TASK") } }
+        @server.script([
+          {type: :slow_stream, match: slow_match, content: "x" * 20, chunk_every: 0.3},
+          {type: :stream, match: fast_match, content: "fast sibling answer"}
+        ])
+        manager = new_manager
+        slow = manager.spawn_run(agent: "worker", task: "SLOW-SIBLING-TASK first", async: true,
+                                 timeout_ms: 0, tool_timeout_ms: 0)
+        await(@server, "the slow child's first wire request", belt: CHILD_BELT_S) { @server.request_count >= 1 }
+        fast = manager.spawn_run(agent: "worker", task: "FAST-SIBLING-TASK second", async: true,
+                                 timeout_ms: 0, tool_timeout_ms: 0)
+
+        # The fast child settles completed while the slow sibling is still
+        # :running with a live pid — the first EOF was handled at once,
+        # not after the sibling pipe closed.
+        wait_terminal(manager, fast[:id])
+        assert_equal :completed, manager.runs.find { |record| record[:id] == fast[:id] }[:state]
+        slow_now = manager.runs.find { |record| record[:id] == slow[:id] }
+        assert_equal :running, slow_now[:state], "the slow sibling is unsettled at the fast child's settle"
+        assert_equal 1, Process.kill(0, slow_now[:pid]), "the slow sibling's pid is alive"
+
+        wait_terminal(manager, slow[:id])
+        assert_equal :completed, manager.runs.find { |record| record[:id] == slow[:id] }[:state]
+        notifies = @hooks.pending_next_turn.count { |p| p[:custom_type] == Subagents::NOTIFY_CUSTOM_TYPE }
+        assert_equal 2, notifies, "exactly one notification per settled child"
+      end
+    end
+
+    def test_the_watcher_exits_with_the_last_record_and_rearms_on_the_next_spawn
+      # I124 (M7): the Sync-wrapped host reactor — the watcher's lifecycle
+      # is observable on the manager's @watcher task.
+      Sync do
+        @server.script([{type: :stream, content: "first"}, {type: :stream, content: "second"}])
+        manager = new_manager
+        run1 = manager.spawn_run(agent: "worker", task: "lifecycle one", async: true, timeout_ms: 0, tool_timeout_ms: 0)
+        wait_terminal(manager, run1[:id])
+        assert_equal :completed, manager.runs.find { |record| record[:id] == run1[:id] }[:state]
+
+        watcher = manager.instance_variable_get(:@watcher)
+        refute_nil watcher, "the spawn armed the watcher"
+        begin
+          Async::Task.current.with_timeout(5) { watcher.wait }
+        rescue Async::TimeoutError
+          flunk "the watcher never exited with the last record"
+        end
+        refute watcher.alive?, "the watcher exited once no record was running"
+
+        run2 = manager.spawn_run(agent: "worker", task: "lifecycle two", async: true, timeout_ms: 0, tool_timeout_ms: 0)
+        rearmed = manager.instance_variable_get(:@watcher)
+        refute_nil rearmed
+        refute_same watcher, rearmed, "the next spawn armed a NEW watcher task"
+        assert rearmed.alive?, "the re-armed watcher is live"
+        wait_terminal(manager, run2[:id])
+        assert_equal :completed, manager.runs.find { |record| record[:id] == run2[:id] }[:state]
+      end
+    end
+
     # --- helpers ---
 
     def new_manager(**opts)

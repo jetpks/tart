@@ -53,8 +53,8 @@ module Tart
     # decision): a `bin/tart -p` subprocess (§4's exact argv/env, built by
     # the public {spawn_argv_and_env}) — foreground = the spawning tool
     # worker blocks on the child's sentinel pipe; async = the watcher
-    # (a plain thread — PHASE 0: kernel.async is reactor-context-only)
-    # polls at POLL_INTERVAL (pi POLL_INTERVAL_MS 250) and on terminal
+    # (a transient reactor task — I107) pops its exit-event queue at the
+    # POLL_INTERVAL cadence (pi POLL_INTERVAL_MS 250) and on terminal
     # delivers the I47 notification + the interactive wake.
     class Manager
       # The scheduler-ready rider (Notification::Signal's mechanism — async
@@ -281,7 +281,8 @@ module Tart
           task: task.to_s,
           task_chars: task.to_s.length, tools: spec[:tools], provider:, model_id:, level:,
           timeout_ms: deadline, tool_timeout_ms: tool_deadline, parent_session: parent_session.to_s,
-          fork: forked, task_text:, exit_pipe: exit_rd, stopped: false, deadline_due: false, signaled: nil,
+          fork: forked, task_text:, exit_pipe: exit_rd, exit_reader: nil, stopped: false, deadline_due: false,
+          signaled: nil,
           # The I79 box seam's snapshot facts (nil-tolerant; historical dirs
           # adopted from disk without them render no badge/model).
           model: spawned_model, context: forked ? "fork" : "fresh",
@@ -1063,6 +1064,12 @@ module Tart
       end
 
       def close_exit_pipe(record)
+        # I124 (M3): the record's exit reader stops FIRST, then the pipe —
+        # every settle funnel (the watcher's re-scan, the stop ladder, the
+        # deadline backstop, the reconcile pass, shutdown) leaves no parked
+        # reader behind, and a terminal record is never re-armed.
+        stop_task_quietly(record[:exit_reader])
+        record[:exit_reader] = nil
         record[:exit_pipe]&.close rescue nil
         record[:exit_pipe] = nil
       end
@@ -1071,9 +1078,11 @@ module Tart
 
       # I107 (T8/V2): the watcher is a TRANSIENT task on the host reactor
       # (never holds the reactor open; the teardown cancel is its unwind).
-      # The per-running-run exit-pipe reads park the fiber evented (the
-      # I78 exit-pipe wake — the child's death EOFs the pipe) on sibling
-      # read tasks; the deadline backstop rides the same loop's sweep
+      # I124 (M3): each watcher instance carries ONE exit-event queue (the
+      # bash tool's reaper handoff idiom — Async::Queue): ONE transient
+      # reader task per RUNNING record, armed ONCE and tracked on the
+      # record, pushes the record at the child's death EOF, and the
+      # watcher pops. The deadline backstop rides the same loop's sweep
       # (the deadline supervisors arm their own timer tasks below). An
       # off-reactor seat (the bare print tail) spawns nothing — the
       # drain's reconcile pass covers settlement there.
@@ -1081,6 +1090,7 @@ module Tart
         return if @shutdown || @watcher&.alive?
 
         task = Async::Task.current? or return
+        @exits = Async::Queue.new
         @watcher = task.async(transient: true) { watch_loop }
         signal_state_change
       end
@@ -1090,42 +1100,35 @@ module Tart
           records = @runs.select { |record| record[:state] == :running }
           break if records.empty?
 
-          # One evented read per running run's exit pipe: the read parks
-          # the fiber until the child's death EOFs it (the I78 wake),
-          # replacing the IO.select poll. The waits are bounded by the
-          # sweep cadence (POLL_INTERVAL — the deadline backstop + the
-          # belt-and-braces exit sweep ride the re-scan below, exactly
-          # today's cadence).
-          read_tasks = records.filter_map do |record|
-            pipe = record[:exit_pipe]
-            next unless pipe
+          # One reader per running record, armed ONCE (tracked on the
+          # record — re-arming returns early while the reader is alive).
+          records.each { |record| arm_exit_reader(record) }
 
-            task = Async::Task.current.async(transient: true) do
-              begin
-                pipe.readpartial(1)
-              rescue EOFError, Errno::EIO, IOError
-                nil
-              end
-            end
-            [record, task]
+          # The event-queue park (I124 M3): the FIRST exit EOF pushes its
+          # record and wakes the pop at once, regardless of sibling pipes
+          # still open; POLL_INTERVAL bounds the pop as the sweep cadence
+          # (the deadline backstop + the belt-and-braces exit sweep ride
+          # the re-scan below, exactly the base cadence). The popped value
+          # is only the wake — the re-scan decides (a record that settled
+          # by another path is skipped; a push that raced a settle is a
+          # stale wake, never a settle). Async::Cancel lands HERE when the
+          # host reactor completes around a parked watcher (the transient
+          # task outlives its run task as a root child, and the scheduler
+          # close cancels it at the park): the rescue turns the cancel
+          # into the FINAL settle pass instead of a lost settle (M8) —
+          # the re-scan below observes the exit through exited? and
+          # settles it on this fiber, exactly the base's behavior, whose
+          # wait park swallowed the same cancel through wait_task_quietly.
+          # Async::Cancel is an Exception, never a StandardError — a bare
+          # rescue would unwind the watcher and drop the settle.
+          begin
+            @exits.pop(timeout: POLL_INTERVAL)
+          rescue Async::Cancel
+            nil # the host's teardown cancel: the re-scan below is the final pass
           end
-          if read_tasks.empty?
-            sleep(POLL_INTERVAL) # the sweep cadence (a task timer)
-          else
-            begin
-              Async::Task.current.with_timeout(POLL_INTERVAL) do
-                read_tasks.each { |_record, task| wait_task_quietly(task) }
-              end
-            rescue Async::TimeoutError
-              nil # the sweep cadence: fall through to the re-scan
-            ensure
-              # No parked read task leaks across passes (each would hold a
-              # pipe read; the next pass re-arms fresh reads).
-              read_tasks.each { |_record, task| stop_task_quietly(task) }
-            end
-          end
-          # Re-scan: the settled pipes' records settle through the full
-          # processor; the sweep covers exits the pipe read missed and
+
+          # Re-scan: exited records settle through the full processor; the
+          # sweep covers exits whose push was lost (a cancelled reader) and
           # the deadline backstop (both-sides T2). The channel's scan
           # rides every pass too (the I107 drain-phase carrier): the
           # loop reactor's poll task is reaped at the root's completion,
@@ -1150,16 +1153,43 @@ module Tart
         retry
       end
 
-      # Wait on a sibling read task; a failed/cancelled sibling never
-      # kills the watcher (its StandardError rescue stays the discipline).
+      # The record's ONCE-armed exit reader (I124 M3): one transient task
+      # per running record, tracked on the record — re-arming returns
+      # early while the reader is alive (never per pass). It parks on the
+      # exit pipe's readpartial (the I78 evented wake — the child's death
+      # EOFs the pipe, raising EOFError here) and pushes the record into
+      # the watcher's event queue. IOError (a pipe closed by a settle
+      # path) pushes too — a stale wake is harmless: the watcher's
+      # re-scan skips terminal records. A reader left behind by a
+      # COMPLETED host reactor is a dead task — alive? is false for it,
+      # so the next live watcher re-arms and settles the exited record
+      # itself (M8; a dead reactor's task is not "alive" for re-arm
+      # purposes).
+      def arm_exit_reader(record)
+        return if record[:exit_reader]&.alive?
+        return unless record[:exit_pipe]
+
+        exits = @exits
+        record[:exit_reader] = Async::Task.current.async(transient: true) do
+          begin
+            record[:exit_pipe].readpartial(1)
+          rescue EOFError, Errno::EIO, IOError
+            nil
+          end
+          exits.push(record)
+        end
+      end
+
+      # Wait on a task being stopped; a failed/cancelled unwind never
+      # kills the caller (the StandardError rescue stays the discipline).
       def wait_task_quietly(task)
         task.wait
       rescue Async::Cancel, StandardError
         nil
       end
 
-      # Bounded stop of a still-parked sibling: the Cancel lands at the
-      # pipe read park (the D2 unwind discipline).
+      # Bounded stop of a still-parked reader/timer task: the Cancel lands
+      # at its park (the pipe read or the sleep — the D2 unwind discipline).
       def stop_task_quietly(task)
         return unless task&.alive?
         # A cross-thread Task#stop is structurally impossible (async raises
@@ -1231,8 +1261,14 @@ module Tart
       # never fatal; terminal foreign history is NOT adopted (the fleet
       # must not flood); a NON-TERMINAL unknown dir is adopted via the
       # existing disk_find (dedupe unchanged) and reaped synchronously,
-      # in-line, once per fleet read. NO new thread — the sweep lives on
-      # the read path only; the watcher stays the one background thread.
+      # in-line, once per fleet read. I124 (M1): an OWNED record is never
+      # handed to the reaper — disk_find returns this process's own live
+      # record for its own dirs, and an owned run converges through the
+      # watcher / reconcile_run → settle_run → notify_completion only
+      # (the ≤5 s box sweep can no longer fabricate a stale-run failure
+      # for a child that finished its work). NO new thread — the sweep
+      # lives on the read path only; the watcher stays the one background
+      # task.
       def sweep_home
         Dir.children(@home).sort.each do |child|
           dir = File.join(@home, child)
@@ -1251,7 +1287,10 @@ module Tart
           next unless owned_status?(disk)
 
           record = disk_find(child)
-          reap_run(record) if record
+          # I124 (M1): the guard is the fix — an owned record (disk_find's
+          # return-existing dedupe) rides the watcher / reconcile_run (the
+          # owned path), never the reaper.
+          reap_run(record) if record && !record[:owned]
         end
       rescue StandardError
         nil # a broken runs root never blocks the fleet list
@@ -1269,6 +1308,17 @@ module Tart
       # notification, no first-stderr-line story: the adopter never
       # speaks for a run it did not spawn.
       def reap_run(record)
+        # I124 (M2): an OWNED record is refused UP FRONT — it routes to
+        # reconcile_run (the owned path: the disk-first adoption or the
+        # full settle processor), never a reaper leg. I78 Law 2/3: the
+        # legs below stay VERBATIM and reachable only for NON-OWNED
+        # records (an adopter never speaks for a run it did not spawn;
+        # a run this process spawned settles through settle_run and
+        # speaks for itself). reconcile_run's own
+        # `return reap_run(record) unless record[:owned]` is the mirror:
+        # the two never recurse for one ownership value.
+        return reconcile_run(record) if record[:owned]
+
         return record if terminal?(record[:state])
 
         disk = read_json(status_path(record))
@@ -1453,7 +1503,7 @@ module Tart
           state: status["state"].to_s.to_sym, dir:, pid: status["pid"], pgid: status["pid"],
           async: true, owned: false,
           timed_out: status["timedOut"] == true, started_at: status["startedAt"],
-          tool_call_id: status["toolCallId"], exit_pipe: nil, stopped: false,
+          tool_call_id: status["toolCallId"], exit_pipe: nil, exit_reader: nil, stopped: false,
           deadline_due: false, signaled: nil,
           # Law 3 — the additive box facts ride the synthesis (nil-tolerant:
           # a historical dir without them renders no badge/model).
@@ -1487,8 +1537,11 @@ module Tart
 
       # The interactive wake (§2.6 — pi triggerTurn on the port's seams):
       # the bridge lands `agent.wake` on the reactor (Loop#wake no-ops
-      # when a run is in flight — race-safe by construction). Best-effort:
-      # the notification is already queued and rides the next drain.
+      # when a run is in flight — race-safe by construction). I124: the
+      # kick is only the IDLE session's door — the notification is
+      # already queued (inside the settle's critical section) and, when
+      # a run is in flight, rides the run-end drain as the next outer
+      # round's opening; an in-flight wake changes nothing.
       def kick_wake
         return unless @kernel
 

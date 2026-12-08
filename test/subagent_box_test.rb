@@ -291,6 +291,29 @@ module Tart
       assert (@pushed ||= []).any?, "the flip requested a draw through the bridge"
     end
 
+    def test_box_sweep_over_an_owned_exited_not_settled_run_reports_a_change
+      # I124 (M1): an OWNED exited-not-settled run — the bare seat armed no
+      # watcher, so the child's death sits in the race window. The sweep
+      # settles it through the OWNED path (reconcile_run → settle_run) and
+      # reports the box-observable change; the reaper's dead-pid leg never
+      # fabricates the stale-run failure.
+      manager = new_manager
+      run = manager.spawn_run(agent: "worker", task: "box sweep race", async: true,
+                              timeout_ms: 5_000, tool_timeout_ms: 0)
+      begin
+        Process.detach(run[:pid]).join
+      rescue Errno::ECHILD, Errno::ESRCH
+        nil
+      end
+      assert_equal :running, manager.runs.first[:state], "the owned record sits unsettled in the race window"
+      refute File.file?(File.join(run[:dir], "result.json"))
+
+      assert_equal true, manager.box_sweep, "the sweep reports the owned run's settle as a box-observable change"
+      assert manager.runs.first[:state] != :running, "the run settled terminal through the owned path"
+      refute File.read(File.join(run[:dir], "result.json")).include?("stale-run reconciliation")
+      refute File.read(File.join(run[:dir], "status.json")).include?("stale-run reconciliation")
+    end
+
     # --- Law 3: the data seams ---
 
     def test_base_status_gains_exactly_the_additive_model_and_context_fields
