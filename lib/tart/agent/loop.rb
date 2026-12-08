@@ -232,9 +232,10 @@ module Tart
       end
 
       # @return [Boolean] whether a run is in flight (I48 — one Loop one
-      #   fiber: #wake no-ops while true, so the completion kick that
-      #   lands mid-run is dropped and the queued notification rides the
-      #   in-flight run's next add_user_message drain instead).
+      #   fiber: #wake no-ops while true, so a completion kick that lands
+      #   mid-run is dropped — and the queued notification is NOT stranded:
+      #   the run's END delivers it, the outer exit check peeking the
+      #   nextTurn queue and opening the next round with it, I124).
       def running?
         @in_run
       end
@@ -244,24 +245,22 @@ module Tart
       # steering message opens the run, the hooks' pending_next_turn
       # queue drains AS the turn's opening messages (the §I47 drain path:
       # user-role wire text, :message_start/:message_end with the
-      # CustomMessage, the session custom_message entry). Empty queue +
-      # empty steering (memory queue AND the file inbox) → returns
-      # immediately with NO model call. NO-OP when a run is in flight
-      # (race-safe: the loop's own running flag guards it — never two
-      # fibers driving one Loop). Must be called on the kernel reactor
-      # fiber, like #run. Returns whether a run was started.
+      # CustomMessage, the session custom_message entry). Nothing pending
+      # (next-turn AND queued messages AND the file inbox) → returns
+      # immediately with NO model call — the check is the PURE peek
+      # (next_turn_pending?), so a queue observed non-empty here cannot
+      # race empty inside the run's own opening arm. NO-OP when a run is
+      # in flight (race-safe: the loop's own running flag guards it —
+      # never two fibers driving one Loop; a notification queued mid-run
+      # opens its round at that run's END, I124). Must be called on the
+      # kernel reactor fiber, like #run. Returns whether a run was
+      # started.
       def wake
         return false if @in_run
 
-        pending = @hooks ? @hooks.pending_next_turn : []
-        if pending.empty? && !queued_messages? && !steer_inbox_pending?
+        if !@hooks&.next_turn_pending? && !queued_messages? && !steer_inbox_pending?
           return false
         end
-
-        # The peek drained the hooks queue atomically (the seam's only
-        # read is a drain); restore it verbatim so the run's own §I47
-        # drain delivers the messages in order.
-        pending.reverse_each { |item| @hooks.send_next_turn(**item) } if @hooks && !pending.empty?
 
         @wake_opening = true
         begin
@@ -495,10 +494,14 @@ module Tart
             follow_up_messages.each { |text| add_user_message(text) } if steering.empty?
             # I48 wake: with no prompt and no steering opening the run, the
             # pending nextTurn queue IS the opening turn (each pending
-            # rides the §I47 drain path). Nothing added (the queue raced
-            # empty between #wake's check and here) → no model call.
-            drain_next_turn_messages if first && @wake_opening
-            break if first && @wake_opening && @new_messages.size == before
+            # rides the §I47 drain path). Same arm at the run's END (I124):
+            # a notification queued while the previous outer round ran is
+            # the round's opening — the exit check only kept the loop
+            # alive because the peek saw it. Nothing added (the queue
+            # raced empty between the check and here) → no model call.
+            opening = first ? @wake_opening : next_turn_pending?
+            drain_next_turn_messages if opening
+            break if opening && @new_messages.size == before
           end
           first = false
           inner_loop
@@ -509,7 +512,14 @@ module Tart
           # in pendingMessages (:295→:212-220, :302-308); discarding here
           # would eat a message that landed in the wind-down window.
           held = steering_messages + follow_up_messages
-          break if held.empty?
+          # I124: the run-end drain — a nextTurn notification queued while
+          # the round ran keeps the loop alive and opens the next round as
+          # its opening messages (the arm above); raced empty there, the
+          # loop breaks with no model call. pi's precedence stands:
+          # steering opens, follow-ups open on an empty steering drain,
+          # and in both arms the queue drains AFTER the opening through
+          # add_user_message.
+          break if held.empty? && !next_turn_pending?
         end
       end
 
@@ -969,6 +979,15 @@ module Tart
           emit(type: :message_end, message: custom)
           @recorder&.append_custom_message(custom_type: pending[:custom_type], content:, display: pending[:display])
         end
+      end
+
+      # The run-end drain's peek (I124): the loop's exit check consults
+      # the hooks queue WITHOUT draining it — the drain family stays
+      # #drain_next_turn_messages alone, so nothing is duplicated or
+      # dropped, and a queue observed here cannot race empty inside the
+      # opening arm undetected (that arm breaks before any model call).
+      def next_turn_pending?
+        @hooks ? @hooks.next_turn_pending? : false
       end
 
       # The batch consult (pi shouldTerminateToolBatch, agent-loop.ts
