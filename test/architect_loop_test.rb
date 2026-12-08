@@ -1087,6 +1087,9 @@ module Tart
     # shape — the register fires only when the module predicate answers on
     # over a DEFAULT boot's resolved settings (no architect_loop row, no
     # env tier); nil (the I95 legs) registers explicitly, byte-unchanged.
+    # context_window: (the threshold legs' additive kwarg) threads the
+    # harness's Agent::Loop constructor a fixed window; nil (the I95 legs)
+    # takes the boot default, byte-unchanged.
     def build_live_harness(space, gate_settings: nil, context_window: nil)
       stage_live_home
       @hooks = Hooks.new
