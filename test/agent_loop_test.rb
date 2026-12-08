@@ -2118,7 +2118,281 @@ module Tart
       join_run(thread)
     end
 
+    # --- I124: the run-end drain (defect A) — a notification queued while
+    # a run is in flight (model call / tool call / post-run compaction)
+    # opens the next outer round THE MOMENT the run ends, through the
+    # §I47 path, with no human message and no re-kick machinery. ---
+
+    # The busy shape 1 — a MODEL call in flight: the slow stream holds the
+    # final turn open while the notify lands; the exit check's peek keeps
+    # the run alive and the queue opens ONE further round as its opening.
+    def test_next_turn_queued_during_a_model_call_opens_the_run_end_round
+      agent, hooks, events, recorder = notify_run_harness
+      @server.script([
+        {type: :slow_stream, content: "x" * 12, chunk_every: 0.1},
+        {type: :message, content: "post-notify reply"},
+      ])
+      thread = run_in_background(agent, "start the work")
+
+      # I103 (B): the request arrival IS the in-flight marker.
+      await(@server, "the model call is in flight") { @server.request_count >= 1 }
+      assert agent.running?, "the model call is in flight when the notify lands"
+      queue_notify(hooks)
+      join_run(thread)
+
+      requests = @server.captured_requests
+      assert_equal 2, requests.size, "exactly ONE further request: the notify round"
+      non_system = requests.last["messages"].reject { |m| %w[system developer].include?(m["role"]) }
+      assert_equal %w[user assistant user], non_system.map { |m| m["role"] }
+      assert_equal "x" * 12, non_system[1]["content"], "the run's final answer landed first"
+      assert_includes non_system.last["content"], NOTIFY_BODY,
+        "the notify rides the round as the trailing user message, AFTER the answer"
+
+      assert_notify_delivery(agent:, events:, recorder:, hooks:, final: "post-notify reply")
+    end
+
+    # The busy shape 2 — a TOOL call in flight (a real bash-shaped tool):
+    # the notify lands while the bash sleep runs; the round opens after
+    # the tool round completed.
+    def test_next_turn_queued_during_a_tool_call_opens_the_run_end_round
+      agent, hooks, events, recorder = notify_run_harness(tools: Tools::Registry.build(selected: %w[bash], cwd: @dir))
+      @server.script([
+        {type: :stream, content: "checking", tool_calls: [{id: "call_1", name: "bash", arguments: {command: "sleep 0.5"}}]},
+        {type: :message, content: "the tool round's answer"},
+        {type: :message, content: "post-notify reply"},
+      ])
+      thread = run_in_background(agent, "run the command")
+
+      await(@server, "request 1 served — the bash tool call is running") { @server.request_count >= 1 }
+      assert agent.running?, "the tool call is in flight when the notify lands"
+      queue_notify(hooks)
+      join_run(thread)
+
+      requests = @server.captured_requests
+      assert_equal 3, requests.size, "the tool round, its answer, then ONE notify round"
+      non_system = requests.last["messages"].reject { |m| %w[system developer].include?(m["role"]) }
+      assert_equal %w[user assistant tool assistant user], non_system.map { |m| m["role"] }
+      assert_equal "the tool round's answer", non_system[3]["content"], "the run's final answer landed first"
+      assert_includes non_system.last["content"], NOTIFY_BODY,
+        "the notify rides the round as the trailing user message, AFTER the answer"
+
+      assert_notify_delivery(agent:, events:, recorder:, hooks:, final: "post-notify reply")
+    end
+
+    # The busy shape 3 — the SCHEDULED post-run compaction: the notify
+    # lands while the summarization request is in flight; the round opens
+    # AFTER the compaction and rides the COMPACTED history (the summary
+    # message leads its request).
+    def test_next_turn_queued_during_the_post_run_compaction_opens_the_run_end_round
+      agent, hooks, events, recorder = notify_run_harness(
+        compaction: {keep_recent_tokens: 1},
+        seed_messages: [Agent::Message.user("old question"),
+                        Agent::Message.new(role: :assistant, content: "old answer")]
+      )
+      agent.request_manual_compaction
+      @server.script([
+        {type: :stream, content: "the turn's answer"},
+        {type: :slow_stream, content: "the compacted summary", chunk_every: 0.1},
+        {type: :message, content: "post-notify reply"},
+      ])
+      thread = run_in_background(agent, "start the work")
+
+      # Request 2 IS the summarization one-shot (the run is strictly
+      # causal: turn, then compaction). Its slow stream holds the
+      # compaction open for the notify.
+      await(@server, "the summarization request is in flight") { @server.request_count >= 2 }
+      assert agent.running?, "the summarization is in flight when the notify lands"
+      queue_notify(hooks)
+      join_run(thread)
+
+      assert events.any? { |e| e[:type] == :compaction }, "a :compaction event was observed"
+      requests = @server.captured_requests
+      assert_equal 3, requests.size, "the turn, the summarization, then ONE notify round"
+      non_system = requests.last["messages"].reject { |m| %w[system developer].include?(m["role"]) }
+      assert_includes non_system.first["content"], "the compacted summary",
+        "the notify round rides the COMPACTED history"
+      assert_includes non_system.last["content"], NOTIFY_BODY,
+        "the notify rides the round as the trailing user message"
+
+      assert_notify_delivery(agent:, events:, recorder:, hooks:, final: "post-notify reply")
+    end
+
+    # FIFO + exactly-once: two notifies queued mid-run open ONE round in
+    # arrival order; a wake landing mid-run still returns false and
+    # touches nothing (the queue it no longer drains-then-restores).
+    def test_next_turn_messages_queued_mid_run_drain_fifo_exactly_once
+      agent, hooks, events, recorder = notify_run_harness
+      @server.script([
+        {type: :slow_stream, content: "x" * 12, chunk_every: 0.1},
+        {type: :message, content: "post-notify reply"},
+      ])
+      thread = run_in_background(agent, "start the work")
+
+      await(@server, "the model call is in flight") { @server.request_count >= 1 }
+      assert agent.running?
+      hooks.send_next_turn(custom_type: "subagent-notify", content: "NOTIFY ONE", display: false)
+      hooks.send_next_turn(custom_type: "subagent-notify", content: "NOTIFY TWO", display: false)
+
+      result = nil
+      kernel = Core::Loop.new(session: ScriptedSession.new)
+      kernel.run { result = agent.wake }
+      assert_equal false, result, "the mid-run wake is still a no-op"
+      join_run(thread)
+
+      requests = @server.captured_requests
+      assert_equal 2, requests.size, "both notifies open ONE round"
+      users = requests.last["messages"].select { |m| m["role"] == "user" }
+      assert_includes users[-2]["content"], "NOTIFY ONE"
+      assert_includes users.last["content"], "NOTIFY TWO", "FIFO: ONE opens before TWO"
+
+      customs = Agent::Session.load_entries(recorder.path).select { |e| e["type"] == "custom_message" }
+      assert_equal ["NOTIFY ONE", "NOTIFY TWO"], customs.map { |e| e["content"] },
+        "one custom_message session entry per message, in order"
+      assert_equal 1, events.count { |e| e[:type] == :agent_start }
+      assert_equal 1, events.count { |e| e[:type] == :agent_end }
+      refute hooks.next_turn_pending?, "nothing left queued"
+      assert_equal "post-notify reply", agent.new_messages.last.content, "the model answered the round"
+    end
+
+    # Run-end precedence, steering arm: the steering reaches the exit
+    # check (the all-terminate batch ends the inner loop at its consult —
+    # the 0.5 s consult is the deterministic window for BOTH queues) and
+    # opens the run-end round; the notify follows it through the
+    # add_user_message drain. Holds at the base too (both-arms pin).
+    def test_run_end_steering_opens_the_round_and_the_next_turn_queue_drains_after_it
+      File.write(File.join(@dir, "fixture.txt"), "x")
+      events = []
+      hooks = Hooks.new(on_event: events_runner(events))
+      hooks.on_tool_call do |_event, _ctx|
+        sleep 0.5 # the fixture's deterministic wind-down window (SleepTool's idiom)
+        {block: true, reason: "t", terminate: true}
+      end
+      tools = Tools::Registry.build(selected: %w[ls], cwd: @dir, hooks: hooks)
+      recorder = Agent::Session::Recorder.new(cwd: @dir, root: File.join(@dir, "agent"))
+      chat = TestChat.build(@server, tools: tools.values, system_prompt: "test prompt")
+      agent = Agent::Loop.new(chat:, tools:, hooks:, recorder:, on_event: events_runner(events))
+      @server.script([
+        {type: :stream, content: "working", tool_calls: [{id: "call_1", name: "ls", arguments: {path: "."}}]},
+        {type: :message, content: "the steered reply"},
+      ])
+      thread = run_in_background(agent, "go")
+
+      await(@server, "request 1 served — the terminated batch consult holds the wind-down") { @server.request_count >= 1 }
+      agent.steer("sort by size")
+      queue_notify(hooks)
+      join_run(thread)
+
+      requests = @server.captured_requests
+      assert_equal 2, requests.size, "ONE round after the terminated turn"
+      users = requests.last["messages"].select { |m| m["role"] == "user" }
+      assert_equal "sort by size", users[-2]["content"], "the steering opens the run-end round"
+      assert_includes users.last["content"], NOTIFY_BODY,
+        "the notify follows the steering through the add_user_message drain"
+      assert_equal 1, events.count { |e| e[:type] == :agent_start }
+      assert_equal 1, events.count { |e| e[:type] == :agent_end }
+      customs = Agent::Session.load_entries(recorder.path).select { |e| e["type"] == "custom_message" }
+      assert_equal 1, customs.size, "ONE custom_message session entry"
+      refute hooks.next_turn_pending?, "nothing left queued"
+      assert_equal "the steered reply", agent.new_messages.last.content, "the model answered the round"
+    end
+
+    # Run-end precedence, follow-up arm: the follow-up waits for FULL
+    # completion (the base's held-arm idiom) and opens the round; the
+    # notify follows it through the add_user_message drain. Holds at the
+    # base too (both-arms pin).
+    def test_run_end_follow_up_opens_the_round_and_the_next_turn_queue_drains_after_it
+      agent, hooks, events = notify_run_harness(tools: {"sleep" => SleepTool.new}, recorder: nil)
+      @server.script([
+        {type: :stream, content: "", tool_calls: [{id: "call_1", name: "sleep", arguments: {label: "a"}}]},
+        {type: :message, content: "the complete answer"},
+        {type: :message, content: "the post-notify reply"},
+      ])
+      thread = run_in_background(agent, "start work")
+
+      await(@server, "request 1 served — the 0.5 s tool is running") { @server.request_count >= 1 }
+      agent.follow_up("after everything")
+      queue_notify(hooks)
+      join_run(thread)
+
+      requests = @server.captured_requests
+      assert_equal 3, requests.size, "the tool round, the complete answer, then ONE round"
+      users = requests.last["messages"].select { |m| m["role"] == "user" }
+      assert_equal "after everything", users[-2]["content"], "the follow-up opens the run-end round"
+      assert_includes users.last["content"], NOTIFY_BODY,
+        "the notify follows the follow-up through the add_user_message drain"
+      assert_equal 1, events.count { |e| e[:type] == :agent_start }
+      assert_equal 1, events.count { |e| e[:type] == :agent_end }
+      refute hooks.next_turn_pending?, "nothing left queued"
+      assert_equal "the post-notify reply", agent.new_messages.last.content, "the model answered the round"
+    end
+
+    # The idle contract: a run ending with nothing pending makes NO
+    # further request, is not left running, and the peek reads false
+    # before and after.
+    def test_a_run_ending_with_nothing_pending_makes_no_extra_request
+      hooks = Hooks.new
+      agent, = agent_on_kernel(hooks:)
+      @server.script([{type: :message, content: "the only answer"}])
+
+      refute hooks.next_turn_pending?, "the peek is false before the run"
+      run_agent(agent, "a plain turn")
+
+      refute agent.running?, "the run is not left running"
+      sleep 0.2 # the settle window: nothing re-kicks the ended run
+      assert_equal 1, @server.request_count, "no further request arrived after the run"
+      refute hooks.next_turn_pending?, "the peek is still false after the run"
+    end
+
     private
+
+    # The I124 notify body (the §2.6 header bytes the Manager sends).
+    NOTIFY_BODY = "Background task completed: **worker**".freeze
+
+    # The event sink (agent_on_kernel's shape, reusable by the direct
+    # constructions below).
+    def events_runner(events)
+      events_mutex = Mutex.new
+      ->(event) { events_mutex.synchronize { events << event } }
+    end
+
+    # A real Hooks + real Recorder over a prompt-opened run (the §I47
+    # session entry is asserted from the FILE, never from memory).
+    def notify_run_harness(tools: {}, recorder: :build, compaction: nil, seed_messages: [])
+      events = []
+      hooks = Hooks.new(on_event: events_runner(events))
+      recorder = recorder == :build ? Agent::Session::Recorder.new(cwd: @dir, root: File.join(@dir, "agent")) : recorder
+      chat = TestChat.build(@server, tools: tools.values, system_prompt: "test prompt")
+      agent = Agent::Loop.new(chat:, tools:, hooks:, recorder:, compaction:, seed_messages:)
+      [agent, hooks, events, recorder]
+    end
+
+    def queue_notify(hooks)
+      hooks.send_next_turn(custom_type: "subagent-notify", content: NOTIFY_BODY, display: false)
+    end
+
+    # The §I47 delivery contract shared by every busy shape: the custom
+    # event pair, ONE custom_message session entry, ONE agent_start/agent
+    # end (the notify round is an outer round of the SAME run), an empty
+    # queue, and the model's answer.
+    def assert_notify_delivery(agent:, events:, recorder:, hooks:, final:)
+      custom_events = events.select { |e| e[:message].respond_to?(:role) && e[:message].role == :custom }
+      assert_equal %i[message_start message_end], custom_events.map { |e| e[:type] },
+        "the §I47 path: exactly one CustomMessage pair, in order"
+      assert_equal "subagent-notify", custom_events.first[:message].custom_type
+      assert_equal NOTIFY_BODY, custom_events.first[:message].content
+      refute custom_events.first[:message].display
+
+      customs = Agent::Session.load_entries(recorder.path).select { |e| e["type"] == "custom_message" }
+      assert_equal 1, customs.size, "ONE custom_message session entry"
+      assert_equal "subagent-notify", customs.first["customType"]
+      assert_equal NOTIFY_BODY, customs.first["content"]
+      assert_equal false, customs.first["display"]
+
+      assert_equal 1, events.count { |e| e[:type] == :agent_start }
+      assert_equal 1, events.count { |e| e[:type] == :agent_end }
+      refute hooks.next_turn_pending?, "the queue is empty after"
+      assert_equal final, agent.new_messages.last.content, "the model answered the notify round"
+    end
 
     # The two-interleaved-tools batch (the de-bridge pins drive it): one
     # streamed response carrying TWO tool calls, then the completion.

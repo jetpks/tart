@@ -116,6 +116,16 @@ module Tart
       nil
     end
 
+    # Whether a nextTurn message waits (the run-end peek, I124): a PURE
+    # READ — drains nothing, appends nothing, emits nothing. The queue is
+    # a same-reactor Array since I107, so the read carries no lock and no
+    # scheduler-visible suspension; #pending_next_turn stays the only
+    # drain (the loop's exit check consults this to open the next outer
+    # round with a notification queued mid-run — no human message).
+    def next_turn_pending?
+      !@next_turn.empty?
+    end
+
     # The drain source (loop-internal): returns the pending queue FIFO and
     # clears it atomically.
     def pending_next_turn

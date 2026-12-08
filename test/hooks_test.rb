@@ -283,5 +283,25 @@ module Tart
       ], @hooks.pending_next_turn, "FIFO with the display default false"
       assert_empty @hooks.pending_next_turn, "the drain source clears the queue"
     end
+
+    # I124 (the run-end drain's peek): a PURE READ — true iff the queue is
+    # non-empty, draining nothing; the drain afterwards still returns BOTH
+    # messages in FIFO order, exactly once, and flips the peek to false.
+    def test_next_turn_pending_is_a_pure_peek_that_drains_nothing
+      refute @hooks.next_turn_pending?, "false on an empty queue"
+
+      @hooks.send_next_turn(custom_type: "subagent-notify", content: "one")
+      assert @hooks.next_turn_pending?, "true once a message is queued"
+
+      @hooks.send_next_turn(custom_type: "subagent-notify", content: "two")
+      assert @hooks.next_turn_pending?, "still true after a second message"
+
+      assert_equal [
+        {custom_type: "subagent-notify", content: "one", display: false},
+        {custom_type: "subagent-notify", content: "two", display: false}
+      ], @hooks.pending_next_turn, "the peek drained NOTHING — the drain returns both, FIFO"
+
+      refute @hooks.next_turn_pending?, "false after the drain"
+    end
   end
 end
